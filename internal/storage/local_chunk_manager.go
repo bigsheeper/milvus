@@ -97,21 +97,10 @@ func (lcm *LocalChunkManager) ReaderAtOffset(ctx context.Context, filePath strin
 	return reader, nil
 }
 
-// Write atomically publishes the data, like an object store PUT (see
-// localstorage.WriteFileAtomic).
+// Write atomically publishes data and persists its directory entries before
+// acknowledging the object store PUT (see localstorage.WriteFileDurable).
 func (lcm *LocalChunkManager) Write(ctx context.Context, filePath string, content []byte) error {
-	dir := path.Dir(filePath)
-	exist, err := lcm.Exist(ctx, dir)
-	if err != nil {
-		return err
-	}
-	if !exist {
-		err := os.MkdirAll(dir, os.ModePerm)
-		if err != nil {
-			return merr.WrapErrIoFailed(filePath, err)
-		}
-	}
-	return merr.WrapErrIoFailed(filePath, localstorage.WriteFileAtomic(filePath, content, os.ModePerm))
+	return merr.WrapErrIoFailed(filePath, localstorage.WriteFileDurable(filePath, content, os.ModePerm))
 }
 
 // MultiWrite writes the data to local storage.

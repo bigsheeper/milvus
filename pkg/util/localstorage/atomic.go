@@ -63,6 +63,55 @@ func WriteFileAtomic(name string, data []byte, perm fs.FileMode) (err error) {
 	return os.Rename(f.Name(), name)
 }
 
+// WriteFileDurable creates parent directories and atomically publishes data,
+// then syncs the containing directory and its ancestors. Directory permissions
+// are 0777 subject to umask; perm controls the file permissions.
+//
+// Unlike WriteFileAtomic, success acknowledges the directory entries as well
+// as the file content. An error after rename leaves the complete new file
+// visible, but its durability is uncertain; callers must not publish metadata
+// referring to it until a retry succeeds.
+func WriteFileDurable(name string, data []byte, perm fs.FileMode) error {
+	dir := parentPath(name)
+	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
+		return err
+	}
+	if err := WriteFileAtomic(name, data, perm); err != nil {
+		return err
+	}
+	// Resolve symlinks before cleaning the path, preserving link/.. semantics.
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	for {
+		if err := syncDirectory(dir); err != nil {
+			return err
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		// Sync existing ancestors too: another writer or an earlier failed attempt
+		// may have created them without persisting their entries. Merely checking
+		// whether this call created a directory cannot establish durability.
+		dir = parent
+	}
+}
+
+func syncDirectory(dir string) (err error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.CombineErrors(err, f.Close()) }()
+	return f.Sync()
+}
+
 func writeAndSync(f *os.File, data []byte) (err error) {
 	defer func() { err = errors.CombineErrors(err, f.Close()) }()
 	if _, err := f.Write(data); err != nil {

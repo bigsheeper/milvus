@@ -22,6 +22,23 @@ Explore is a separate layout: local temporary manifests live under
 `localStorage.path/__explore_temp__/`; remote manifests live under
 `__explore_temp__/` at the bucket root, without `minio.rootPath`.
 
+## Local PUT durability
+
+`LocalChunkManager.Write` publishes a complete file by rename, then syncs the
+containing directory and its ancestors before returning success. New directory
+entries must be persisted before a manifest or metadata pointer references the
+object. Existing ancestors are synced too: they may come from a concurrent
+write or a previous attempt whose sync failed. This adds directory fsync work
+to each local PUT; no process-local cache assumes that an existing path is
+durable.
+
+A directory-sync failure after rename returns an error even though the complete
+new file is already visible. The caller must retry before publishing dependent
+metadata. `localstorage.WriteFileAtomic` alone retains its weaker atomicity-only
+contract; durable PUTs use `WriteFileDurable`. Local cache writes and the
+`LocalChunkManager.Copy` path are outside this guarantee. Unit fault injection
+checks sync ordering and error propagation, not a real power-loss recovery.
+
 ## Path ownership
 
 - Writers use shared layout helpers: `storage.SegmentManifestBasePath`,

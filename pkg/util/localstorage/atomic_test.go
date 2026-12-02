@@ -162,3 +162,33 @@ func TestIsTemp(t *testing.T) {
 	require.False(t, IsTemp("/root/.milvus-tmp-dir/object"))
 	require.False(t, IsTemp("/root/dir/object"))
 }
+
+func TestDurableWritePreservesResolvedParent(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "actual", "child"), 0o700))
+	require.NoError(t, os.Symlink(filepath.Join(root, "actual", "child"), filepath.Join(root, "link")))
+	name := filepath.Join(root, "link") + "/../new/object"
+	require.NoError(t, WriteFileDurable(name, []byte("data"), 0o600))
+	requireContent(t, filepath.Join(root, "actual", "new", "object"), "data")
+	_, err := os.Stat(filepath.Join(root, "new"))
+	require.True(t, os.IsNotExist(err))
+}
+
+func TestDurableWriteSyncsDirectoryOnReplacement(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "object")
+	require.NoError(t, WriteFileDurable(name, []byte("old"), 0o600))
+	var original func(*os.File) error
+	patch := mockey.Mock((*os.File).Sync).Origin(&original).To(func(f *os.File) error {
+		if f.Name() == dir {
+			return syscall.EIO
+		}
+		return original(f)
+	}).Build()
+	err := WriteFileDurable(name, []byte("new"), 0o600)
+	patch.UnPatch()
+	require.ErrorIs(t, err, syscall.EIO)
+	requireContent(t, name, "new")
+	requireNoTemp(t, dir)
+	require.NoError(t, WriteFileDurable(name, []byte("new"), 0o600))
+}

@@ -22,13 +22,78 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"syscall"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 )
+
+// Successful local PUTs must persist the object name and each newly created
+// parent before metadata can safely refer to the object.
+func TestLocalChunkManagerWriteSyncsDirectories(t *testing.T) {
+	root := t.TempDir()
+	key := filepath.Join(root, "new", "nested", "object")
+	cm := NewLocalChunkManager(objectstorage.RootPath(root))
+	var synced []string
+	var original func(*os.File) error
+	patch := mockey.Mock((*os.File).Sync).Origin(&original).To(func(f *os.File) error {
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			// The file must have been completely published before directory sync.
+			data, err := os.ReadFile(key)
+			require.NoError(t, err)
+			require.Equal(t, "data", string(data))
+			synced = append(synced, f.Name())
+		}
+		return original(f)
+	}).Build()
+	defer patch.UnPatch()
+	require.NoError(t, cm.Write(context.Background(), key, []byte("data")))
+	require.GreaterOrEqual(t, len(synced), 3)
+	require.Equal(t, []string{filepath.Dir(key), filepath.Join(root, "new"), root}, synced[:3])
+}
+
+func TestLocalChunkManagerDirectorySyncFailureAndRetry(t *testing.T) {
+	root := t.TempDir()
+	key := filepath.Join(root, "new", "nested", "object")
+	cm := NewLocalChunkManager(objectstorage.RootPath(root))
+	var failed bool
+	var original func(*os.File) error
+	patch := mockey.Mock((*os.File).Sync).Origin(&original).To(func(f *os.File) error {
+		if f.Name() == root {
+			failed = true
+			return syscall.EIO
+		}
+		return original(f)
+	}).Build()
+	err := cm.Write(context.Background(), key, []byte("data"))
+	patch.UnPatch()
+	require.Error(t, err, "an unsynced ancestor must not be acknowledged")
+	require.True(t, failed)
+	data, readErr := cm.Read(context.Background(), key)
+	require.NoError(t, readErr)
+	require.Equal(t, "data", string(data), "sync failure after rename has an uncertain durable outcome")
+
+	// The directories now exist. Retry still has to sync the failed ancestor,
+	// rather than assuming that existing directories are already durable.
+	var retried bool
+	patch = mockey.Mock((*os.File).Sync).Origin(&original).To(func(f *os.File) error {
+		if f.Name() == root {
+			retried = true
+		}
+		return original(f)
+	}).Build()
+	defer patch.UnPatch()
+	require.NoError(t, cm.Write(context.Background(), key, []byte("data")))
+	require.True(t, retried)
+}
 
 func TestLocalChunkManagerWriteReplacesAtomically(t *testing.T) {
 	root := t.TempDir()

@@ -35,6 +35,7 @@ var _ interceptors.InterceptorWithMetrics = (*shardInterceptor)(nil)
 // shardInterceptor is the implementation of shard management interceptor.
 type shardInterceptor struct {
 	shardManager shards.ShardManager
+	pkIndex      *pkIndexAdapter
 	ops          map[message.MessageType]interceptors.AppendInterceptorCall
 }
 
@@ -69,8 +70,15 @@ func (impl *shardInterceptor) handleRestoreSnapshot(ctx context.Context, msg mes
 	if body.GetCollectionHeader() == nil || body.GetCollection().GetCollectionSchema() == nil {
 		return nil, status.NewUnrecoverableError("restore snapshot creation payload is incomplete")
 	}
+	createdPKIndex, err := impl.pkIndex.addCollection(ctx, msg.VChannel(), body.GetCollectionHeader().GetCollectionId(), body.GetCollection().GetCollectionSchema())
+	if err != nil {
+		return nil, status.NewUnrecoverableError("create primary key index of restored collection %d: %v", body.GetCollectionHeader().GetCollectionId(), err)
+	}
 	id, err := appendOp(ctx, msg)
 	if err != nil {
+		if createdPKIndex {
+			impl.pkIndex.removeCollection(ctx, msg.VChannel())
+		}
 		return id, err
 	}
 	created := messageutil.RestoreCollectionMessage(msg.IntoImmutableMessage(id))
@@ -104,7 +112,7 @@ func (impl *shardInterceptor) handleCreateCollection(ctx context.Context, msg me
 		return nil, status.NewUnrecoverableError("create collection message does not contain collection schema")
 	}
 	// Validate legacy serialized schemas before appending the creation message.
-	messageutil.MustGetSchemaFromCreateCollectionMessageBody(body)
+	schema := messageutil.MustGetSchemaFromCreateCollectionMessageBody(body)
 	header := createCollectionMsg.Header()
 	if err := impl.shardManager.CheckIfCollectionCanBeCreated(header.GetCollectionId()); err != nil {
 		impl.shardManager.Logger().Warn(ctx, "collection already exists when creating collection", mlog.FieldCollectionID(header.GetCollectionId()))
@@ -113,8 +121,18 @@ func (impl *shardInterceptor) handleCreateCollection(ctx context.Context, msg me
 		// return nil, status.NewUnrecoverableError(err.Error())
 	}
 
+	// Create the primary key index target before append so a collection whose
+	// index cannot be created is not appended either.
+	createdPKIndex, err := impl.pkIndex.addCollection(ctx, msg.VChannel(), header.GetCollectionId(), schema)
+	if err != nil {
+		return nil, status.NewUnrecoverableError("create primary key index of collection %d: %v", header.GetCollectionId(), err)
+	}
+
 	msgID, err := appendOp(ctx, msg)
 	if err != nil {
+		if createdPKIndex {
+			impl.pkIndex.removeCollection(ctx, msg.VChannel())
+		}
 		return msgID, err
 	}
 	impl.shardManager.CreateCollection(message.MustAsImmutableCreateCollectionMessageV1(msg.IntoImmutableMessage(msgID)))
@@ -139,6 +157,7 @@ func (impl *shardInterceptor) handleDropCollection(ctx context.Context, msg mess
 		return msgID, err
 	}
 	impl.shardManager.DropCollection(message.MustAsImmutableDropCollectionMessageV1(msg.IntoImmutableMessage(msgID)))
+	impl.pkIndex.removeCollection(ctx, dropCollectionMessage.VChannel())
 	function.GetManager().Release(dropCollectionMessage.Header().GetCollectionId(), WALFunctionRunnerKey(dropCollectionMessage.VChannel()))
 	return msgID, nil
 }
@@ -488,6 +507,7 @@ func (impl *shardInterceptor) handleTruncateCollectionMessage(ctx context.Contex
 
 // Close closes the segment interceptor.
 func (impl *shardInterceptor) Close() {
+	impl.pkIndex.close(context.TODO())
 	if schemaProvider, ok := impl.shardManager.(collectionSchemaProvider); ok {
 		for collectionID, schemaInfo := range schemaProvider.GetAllCollectionSchemaInfos() {
 			function.GetManager().Release(collectionID, WALFunctionRunnerKey(schemaInfo.VChannel))
@@ -533,15 +553,32 @@ func (u mutableInsertOrUpsert) OverwriteBody(insert *msgpb.InsertRequest) {
 	u.overwriteColumns(columns)
 }
 
-func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (msgID message.MessageID, err error) {
+	attempt := getPKIndexAttempt(ctx)
+	appendDispatched := false
+	var undoPKIndex func()
+	defer func() {
+		if err != nil {
+			if !appendDispatched {
+				attempt.markRejectedBeforeAppend()
+			}
+			if undoPKIndex != nil {
+				undoPKIndex()
+			}
+		}
+	}()
+
 	// Hold one specialized wrapper through validation, materialization and assignment.
 	mutable := mutableInsertOrUpsert{ctx: ctx}
+	var typedInsert message.MutableInsertMessageV2
+	var typedUpsert message.MutableUpsertMessageV2
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
-		typed, err := message.AsMutableInsertMessageV2(msg)
-		if err != nil {
-			return nil, status.NewUnrecoverableError("invalid Insert V2 header: %v", err)
+		typed, convErr := message.AsMutableInsertMessageV2(msg)
+		if convErr != nil {
+			return nil, status.NewUnrecoverableError("invalid Insert V2 header: %v", convErr)
 		}
+		typedInsert = typed
 		h := typed.Header()
 		mutable.header = &message.InsertOrUpsertHeader{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion}
 		// Reuse this attempt's body for function reads, writeback and sizing.
@@ -567,10 +604,11 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		}
 		mutable.overwriteHeader = func() { typed.OverwriteHeader(h) }
 	case message.MessageTypeUpsert:
-		typed, err := message.AsMutableUpsertMessageV2(msg)
-		if err != nil {
-			return nil, status.NewUnrecoverableError("invalid Upsert header: %v", err)
+		typed, convErr := message.AsMutableUpsertMessageV2(msg)
+		if convErr != nil {
+			return nil, status.NewUnrecoverableError("invalid Upsert header: %v", convErr)
 		}
+		typedUpsert = typed
 		h := typed.Header()
 		mutable.header = &message.InsertOrUpsertHeader{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion, DeleteRows: h.DeleteRows}
 		// Reuse this attempt's body for function reads, writeback and sizing.
@@ -694,6 +732,14 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			return nil, insertOrUpsertSizingError(err)
 		}
 	}
+	var pkMutated bool
+	undoPKIndex, pkMutated, err = impl.pkIndex.applyInPlace(ctx, msg, typedInsert, typedUpsert, &mutable, readProjection)
+	if err != nil {
+		return nil, err
+	}
+	if pkMutated {
+		projection = nil
+	}
 	var deleteBytes uint64
 	if header.GetDeleteRows() > 0 {
 		body, err := readProjection()
@@ -733,6 +779,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetDeleteRows(), deleteBytes)
 	}
 
+	appendDispatched = true
 	return appendOp(ctx, msg)
 }
 

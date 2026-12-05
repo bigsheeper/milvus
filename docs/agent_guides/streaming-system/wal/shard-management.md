@@ -35,6 +35,28 @@ There is no separate Upsert flags validator. Ordinary CChannel messages skip
 shard effects; the existing PChannel-level exception remains.
 See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/upsert_message.md).
 
+## Primary key index write path
+
+When `streaming.pkindex.enabled` is true, the shard builder installs
+`InterceptorBuildParam.PKIndexHook` and maintains a per-vchannel `dedup.Decider`
+registry for collections with `AutoID == false` (populated on WAL open and
+maintained on `CreateCollection`, `RestoreSnapshot`, and `DropCollection`).
+
+- Transactional `Insert`/`Upsert` and legacy `Insert V1` are rejected as
+  unrecoverable on pkindex-enabled vchannels; intra-batch duplicate primary keys
+  are rejected with `InvalidArgument`.
+- In `handleInsertOrUpsert`, after sizing and before `deleteBytes`,
+  `AssignSegments`, and `CheckProperties`, companion delete PKs decided during
+  `PKIndexHook.Acquire` are applied in place: `Insert V2` is promoted in place
+  to `Upsert V2` (`PromoteInsertToUpsertWithDeleteEffects`) while keeping
+  field-1 `InsertRows` bytes untouched, and `Upsert V2` appends only keys not
+  already covered by an existing `AllPartitions` delete effect
+  (`ReplaceUpsertDeleteEffectsWithUndo`, preserving partition-scoped delete
+  effects and `PartialUpdateCas`).
+- Any error or `ErrRedo` restores the pre-mutation `_t`, `_h`, `_ch`, payload,
+  and projection cache via `undo()` (preserving `_tt` for `InDoubt` tracking).
+  See [Primary Key Index Write Path](../../../design-docs/design_docs/primary-key-index/write-path.md).
+
 ## Physical record budget
 
 Before charging segment rows/bytes or delete accounting, the shard handler

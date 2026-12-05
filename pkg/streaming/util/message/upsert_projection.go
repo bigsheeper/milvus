@@ -198,16 +198,72 @@ func decodeInsertRowsProjection(payload []byte, rows *InsertRows, projection *In
 // ReplaceUpsertDeleteEffects replaces explicit effects while copying the other
 // encoded fields unchanged. Encryption still covers the complete payload.
 func ReplaceUpsertDeleteEffects(ctx context.Context, msg MutableUpsertMessageV2, effects []*messagespb.UpsertDeleteEffect) error {
-	raw, err := msg.(interface {
-		decodePayload(context.Context) ([]byte, error)
-	}).decodePayload(ctx)
+	_, err := ReplaceUpsertDeleteEffectsWithUndo(ctx, msg, effects)
+	return err
+}
+
+// ReplaceUpsertDeleteEffectsWithUndo replaces explicit delete effects in place
+// while copying all other encoded wire fields unchanged, and returns an undo
+// function that restores the message properties, payload, header DeleteRows,
+// and projection cache if the append attempt fails or redoes.
+func ReplaceUpsertDeleteEffectsWithUndo(ctx context.Context, msg MutableUpsertMessageV2, effects []*messagespb.UpsertDeleteEffect) (func(), error) {
+	impl := msg.(interface{ rawMessageImpl() *messageImpl }).rawMessageImpl()
+	restoreRaw := impl.snapshotMutation()
+	header := msg.Header()
+	oldDeleteRows := header.DeleteRows
+	deleteRows, err := rewriteDeleteEffectsPayload(ctx, impl, true, effects)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	header.DeleteRows = deleteRows
+	msg.OverwriteHeader(header)
+	return func() {
+		restoreRaw()
+		header.DeleteRows = oldDeleteRows
+	}, nil
+}
+
+// PromoteInsertToUpsertWithDeleteEffects promotes an Insert V2 message in place
+// to Upsert V2 with the given delete effects. Field 1 (InsertRows) is copied
+// raw without decoding ordinary columns; encryption (if enabled) re-encrypts
+// the complete payload and updates the cipher header. The returned undo
+// function restores the message back to its pre-promotion Insert V2 state.
+func PromoteInsertToUpsertWithDeleteEffects(ctx context.Context, msg MutableInsertMessageV2, effects []*messagespb.UpsertDeleteEffect) (MutableUpsertMessageV2, func(), error) {
+	impl := msg.(interface{ rawMessageImpl() *messageImpl }).rawMessageImpl()
+	restoreRaw := impl.snapshotMutation()
+	src := msg.Header()
+	deleteRows, err := rewriteDeleteEffectsPayload(ctx, impl, false, effects)
+	if err != nil {
+		return nil, nil, err
+	}
+	upsertHeader := &UpsertMessageHeader{
+		CollectionId:  src.CollectionId,
+		Partitions:    src.Partitions,
+		SchemaVersion: src.SchemaVersion,
+		DeleteRows:    deleteRows,
+	}
+	encodedHeader, err := EncodeProto(upsertHeader)
+	if err != nil {
+		restoreRaw()
+		return nil, nil, err
+	}
+	impl.properties.Set(messageTypeKey, MessageTypeUpsert.marshal())
+	impl.properties.Set(messageHeader, encodedHeader)
+	return &specializedMutableMessageImpl[*UpsertMessageHeader, *UpsertMessageBody]{
+		header:      upsertHeader,
+		messageImpl: impl,
+	}, restoreRaw, nil
+}
+
+func rewriteDeleteEffectsPayload(ctx context.Context, impl *messageImpl, isUpsert bool, effects []*messagespb.UpsertDeleteEffect) (uint64, error) {
+	raw, err := impl.decodePayload(ctx)
+	if err != nil {
+		return 0, err
 	}
 	// Reuse this plaintext: replacement invalidates any existing projection.
-	projection, err := decodeInsertOrUpsertProjection(raw, true)
+	projection, err := decodeInsertOrUpsertProjection(raw, isUpsert)
 	if err != nil {
-		return errors.Wrap(ErrMalformedBody, err.Error())
+		return 0, errors.Wrap(ErrMalformedBody, err.Error())
 	}
 	payload := make([]byte, 0, len(raw))
 	if err := upsertWireFields(raw, func(number protowire.Number, _ protowire.Type, encoded, _ []byte) error {
@@ -216,27 +272,55 @@ func ReplaceUpsertDeleteEffects(ctx context.Context, msg MutableUpsertMessageV2,
 		}
 		return nil
 	}); err != nil {
-		return errors.Wrap(ErrMalformedBody, err.Error())
+		return 0, errors.Wrap(ErrMalformedBody, err.Error())
 	}
 	suffix, err := proto.Marshal(&UpsertMessageBody{DeleteEffects: fastpb.CompactDeleteEffects(projection.GetRows().GetPrimaryKeys(), effects)})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	payload = append(payload, suffix...)
-	if err := msg.(interface{ replaceUpsertPayload([]byte) error }).replaceUpsertPayload(payload); err != nil {
-		return err
+	if err := impl.replaceUpsertPayload(payload); err != nil {
+		return 0, err
 	}
-	header := msg.Header()
-	header.DeleteRows = 0
+	var deleteRows uint64
 	for _, effect := range effects {
 		keys := effect.GetPrimaryKeys()
 		if effect.GetAllInsertedKeys() != nil {
 			keys = projection.GetRows().GetPrimaryKeys()
 		}
-		header.DeleteRows += uint64(UpsertPrimaryKeyCount(keys))
+		deleteRows += uint64(UpsertPrimaryKeyCount(keys))
 	}
-	msg.OverwriteHeader(header)
-	return nil
+	return deleteRows, nil
+}
+
+func (m *messageImpl) rawMessageImpl() *messageImpl {
+	return m
+}
+
+func (m *messageImpl) snapshotMutation() func() {
+	oldType, hasType := m.properties.Get(messageTypeKey)
+	oldHeader, hasHeader := m.properties.Get(messageHeader)
+	oldCipher, hasCipher := m.properties.Get(messageCipherHeader)
+	oldPayload := m.payload
+	return func() {
+		if hasType {
+			m.properties.Set(messageTypeKey, oldType)
+		} else {
+			m.properties.Delete(messageTypeKey)
+		}
+		if hasHeader {
+			m.properties.Set(messageHeader, oldHeader)
+		} else {
+			m.properties.Delete(messageHeader)
+		}
+		if hasCipher {
+			m.properties.Set(messageCipherHeader, oldCipher)
+		} else {
+			m.properties.Delete(messageCipherHeader)
+		}
+		m.payload = oldPayload
+		m.insertOrUpsertProjectionCache = nil
+	}
 }
 
 func (m *messageImpl) replaceUpsertPayload(payload []byte) error {

@@ -19,6 +19,26 @@ through the attempt; config refresh affects subsequent attempts. Redo re-enters
 the lock and captures a fresh budget, including after an intervening AlterWAL.
 The lock interceptor does not inspect message properties or clone replicated DDL.
 
+## Pre-TimeTick Write Hooks
+
+Under the shared VChannel lock and before `TimeTick` allocates the write
+timestamp, `DoAppend` runs two optional hooks for non-replicated messages in
+fixed order:
+
+1. `InterceptorBuildParam.PKIndexHook` (`WriteHook`, installed by `shard` when
+   `streaming.pkindex.enabled` is true) — performs primary-key-index admission,
+   per-key FIFO serialization, and decision. If the index must wait for recovery
+   or observe, it returns `*interceptors.WaitRequiredError` before `RowLock` is
+   touched, releasing WAL locks so `redo` can wait outside the append locks via
+   `WaitOutsideAppend`. Its deferred release callback receives the final append
+   error to resolve the intent as `Appended`, `NotAppended`, or `InDoubt`.
+2. `InterceptorBuildParam.RowLock` (`MessageRowLock`, installed by
+   `partialupdate` when CAS is enabled) — takes per-PK row locks for partial
+   update CAS.
+
+Hooks release in LIFO order (`RowLock` -> `PKIndexHook` -> WAL locks) after the
+downstream append returns.
+
 ## Local flush and replication
 
 Every successfully appended exclusive operation aborts transactions in its lock

@@ -485,3 +485,114 @@ func TestRecordBudgetCapturedPerLockAttempt(t *testing.T) {
 	}
 	require.Equal(t, 2, captures, "redo re-enters the lock with the original parent context")
 }
+
+type testWriteHook func(context.Context, message.MutableMessage) (context.Context, func(error), error)
+
+func (f testWriteHook) Acquire(ctx context.Context, msg message.MutableMessage) (context.Context, func(error), error) {
+	return f(ctx, msg)
+}
+
+func TestPKIndexHookRunsBeforeRowLockAndReleasesLIFOWithErr(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rowLockErr error
+		appendErr  error
+		wantPKArg  error
+	}{
+		{name: "append succeeds"},
+		{name: "append fails", appendErr: errors.New("wal write failed"), wantPKArg: nil},
+		{name: "row lock fails", rowLockErr: errors.New("row lock rejected"), wantPKArg: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var order []string
+			var gotPKErr error
+			interceptor := newTestInterceptor()
+			interceptor.buildParam = &interceptors.InterceptorBuildParam{
+				PKIndexHook: testWriteHook(func(ctx context.Context, _ message.MutableMessage) (context.Context, func(error), error) {
+					require.False(t, interceptor.vchannelLocker.TryLock(testVChannel), "shard lock must be held before PKIndexHook")
+					order = append(order, "pk_acquire")
+					return ctx, func(err error) {
+						gotPKErr = err
+						order = append(order, "pk_release")
+						require.False(t, interceptor.vchannelLocker.TryLock(testVChannel), "shard lock must still be held during pk_release")
+					}, nil
+				}),
+				RowLock: testRowLock(func(ctx context.Context, _ message.MutableMessage) (context.Context, func(), error) {
+					order = append(order, "row_acquire")
+					if tc.rowLockErr != nil {
+						return ctx, nil, tc.rowLockErr
+					}
+					return ctx, func() {
+						order = append(order, "row_release")
+					}, nil
+				}),
+			}
+			_, err := interceptor.DoAppend(context.Background(), newLockTestInsertMessage(testVChannel), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				order = append(order, "append")
+				return walimplstest.NewTestMessageID(1), tc.appendErr
+			})
+			switch {
+			case tc.rowLockErr != nil:
+				require.ErrorIs(t, err, tc.rowLockErr)
+				require.ErrorIs(t, gotPKErr, tc.rowLockErr)
+				require.Equal(t, []string{"pk_acquire", "row_acquire", "pk_release"}, order)
+			case tc.appendErr != nil:
+				require.ErrorIs(t, err, tc.appendErr)
+				require.ErrorIs(t, gotPKErr, tc.appendErr)
+				require.Equal(t, []string{"pk_acquire", "row_acquire", "append", "row_release", "pk_release"}, order)
+			default:
+				require.NoError(t, err)
+				require.NoError(t, gotPKErr)
+				require.Equal(t, []string{"pk_acquire", "row_acquire", "append", "row_release", "pk_release"}, order)
+			}
+			require.True(t, interceptor.vchannelLocker.TryLock(testVChannel))
+			interceptor.vchannelLocker.Unlock(testVChannel)
+		})
+	}
+}
+
+func TestPKIndexHookWaitRequiredExitsBeforeRowLock(t *testing.T) {
+	waitErr := &interceptors.WaitRequiredError{Wait: func(context.Context) error { return nil }}
+	interceptor := newTestInterceptor()
+	interceptor.buildParam = &interceptors.InterceptorBuildParam{
+		PKIndexHook: testWriteHook(func(ctx context.Context, _ message.MutableMessage) (context.Context, func(error), error) {
+			return ctx, nil, waitErr
+		}),
+		RowLock: testRowLock(func(context.Context, message.MutableMessage) (context.Context, func(), error) {
+			t.Fatal("row lock must not be acquired when PKIndexHook returns WaitRequiredError")
+			return nil, nil, nil
+		}),
+	}
+	_, err := interceptor.DoAppend(context.Background(), newLockTestInsertMessage(testVChannel), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("append must not run when PKIndexHook returns WaitRequiredError")
+		return nil, nil
+	})
+	var got *interceptors.WaitRequiredError
+	require.ErrorAs(t, err, &got)
+	require.True(t, interceptor.vchannelLocker.TryLock(testVChannel))
+	interceptor.vchannelLocker.Unlock(testVChannel)
+}
+
+func TestPKIndexHookSkipsReplicatedMessages(t *testing.T) {
+	interceptor := newTestInterceptor()
+	interceptor.buildParam = &interceptors.InterceptorBuildParam{
+		PKIndexHook: testWriteHook(func(context.Context, message.MutableMessage) (context.Context, func(error), error) {
+			t.Fatal("replicated message must skip PKIndexHook")
+			return nil, nil, nil
+		}),
+	}
+	sourceID := walimplstest.NewTestMessageID(1)
+	msg := newLockTestInsertMessage(testVChannel).WithReplicateHeader(&message.ReplicateHeader{
+		ClusterID:              "source",
+		MessageID:              sourceID,
+		LastConfirmedMessageID: sourceID,
+		VChannel:               testVChannel,
+	})
+	appended := false
+	_, err := interceptor.DoAppend(context.Background(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		appended = true
+		return nil, nil
+	})
+	require.NoError(t, err)
+	require.True(t, appended)
+}

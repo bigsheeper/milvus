@@ -38,6 +38,23 @@ func WaitOutsideAppend(ctx context.Context, wait func() error) error {
 	return wait()
 }
 
+// WaitRequiredError signals that an append must wait outside the WAL locks
+// (via the redo interceptor) before retrying admission.
+type WaitRequiredError struct {
+	Wait func(ctx context.Context) error
+}
+
+func (e *WaitRequiredError) Error() string {
+	return "append requires waiting outside WAL locks"
+}
+
+// WriteHook coordinates writes under the shard lifecycle lock and before
+// TimeTick allocates the write timestamp, while passing the final append error
+// to its release callback so the hook can record the durable outcome.
+type WriteHook interface {
+	Acquire(ctx context.Context, msg message.MutableMessage) (context.Context, func(err error), error)
+}
+
 // MessageRowLock coordinates writes before their visibility timestamp is
 // allocated. The lock interceptor calls it under the shard lifecycle lock for
 // every non-replicated message. The returned context may retain decoded write
@@ -64,6 +81,7 @@ type InterceptorBuildParam struct {
 	TxnManager             *txn.TxnManager              // The transaction manager for the wal, used to manage the transactions.
 	ShardManager           shards.ShardManager          // The shard manager for the wal, used to manage the shards, segment assignment, partition.
 	ReplicateManager       replicates.ReplicatesManager // The replicates manager for the wal, used to manage the replicates.
+	PKIndexHook            WriteHook                    // Optional primary-key-index write hook, taken by the lock interceptor before RowLock.
 	RowLock                MessageRowLock               // Optional per-write row lock, taken by the lock interceptor.
 }
 

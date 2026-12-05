@@ -49,8 +49,50 @@ func (r *redoAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 			}
 			continue
 		}
+		var waitReq *interceptors.WaitRequiredError
+		if errors.As(err, &waitReq) {
+			// The inner chain has released its WAL locks before waiting.
+			if err := interceptors.WaitOutsideAppend(ctx, func() error { return r.waitRequired(ctx, waitReq) }); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		return msgID, err
 	}
+}
+
+func (r *redoAppendInterceptor) waitRequired(ctx context.Context, req *interceptors.WaitRequiredError) error {
+	select {
+	case <-r.gracefulStop:
+		return status.NewOnShutdownError("redo interceptor is on shutdown")
+	default:
+	}
+	if caller, ok := ctx.Value(callerContextKey{}).(context.Context); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = contextutil.MergeContext(caller, ctx)
+		defer cancel()
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-r.gracefulStop:
+			cancel()
+		case <-done:
+		}
+	}()
+	err := req.Wait(waitCtx)
+	if err != nil {
+		select {
+		case <-r.gracefulStop:
+			return status.NewOnShutdownError("redo interceptor is on shutdown")
+		default:
+		}
+		return err
+	}
+	return nil
 }
 
 type callerContextKey struct{}

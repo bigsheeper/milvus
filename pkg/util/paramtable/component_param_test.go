@@ -2457,6 +2457,19 @@ func TestPartialUpdateRecoveryDecodeTimeoutConfig(t *testing.T) {
 	assert.Equal(t, 5*time.Second, item.GetAsDurationByParse())
 }
 
+func TestPKIndexEnabledConfig(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	item := &params.StreamingCfg.PKIndexEnabled
+	assert.Equal(t, "streaming.pkindex.enabled", item.Key)
+	assert.False(t, item.Export)
+	assert.False(t, item.GetAsBool())
+	assert.NoError(t, params.Save(item.Key, "true"))
+	assert.True(t, item.GetAsBool())
+	assert.NoError(t, params.Reset(item.Key))
+	assert.False(t, item.GetAsBool())
+}
+
 func TestSnapshotDescriptionLengthConfig(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))

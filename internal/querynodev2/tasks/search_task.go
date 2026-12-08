@@ -105,7 +105,7 @@ func (t *SearchTask) GetNodeID() int64 {
 }
 
 func (t *SearchTask) IsGpuIndex() bool {
-	return t.collection.IsGpuIndex()
+	return t.collection != nil && t.collection.IsGpuIndex()
 }
 
 func (t *SearchTask) Context() context.Context {
@@ -427,6 +427,12 @@ func (t *SearchTask) PruneQueued(now time.Time) (scheduler.Task, int, error) {
 	return t.pruneMembers(func(m *SearchTask) error { return m.queueBudget.ExpiryError(m.ctx, now) })
 }
 
+// PruneExpired drops only canceled or deadline-expired members, keeping live
+// requests when no backlog waits behind this task.
+func (t *SearchTask) PruneExpired(now time.Time) (scheduler.Task, int, error) {
+	return t.pruneMembers(func(m *SearchTask) error { return m.queueBudget.DeadlineError(m.ctx, now) })
+}
+
 // PruneCanceled implements scheduler.PrunableTask. It must run before
 // Execute, while every member still holds its own placeholder group.
 //
@@ -725,6 +731,16 @@ func (t *StreamingSearchTask) PruneCanceled() (scheduler.Task, int, error) {
 // Streaming tasks never merge, so their own budget covers the entire task.
 func (t *StreamingSearchTask) PruneQueued(now time.Time) (scheduler.Task, int, error) {
 	if err := t.queueBudget.ExpiryError(t.ctx, now); err != nil {
+		t.finishPruned(err)
+		return nil, 1, err
+	}
+	return t, 0, nil
+}
+
+// PruneExpired drops only a canceled or deadline-expired streaming task, keeping
+// live work when no backlog waits behind it.
+func (t *StreamingSearchTask) PruneExpired(now time.Time) (scheduler.Task, int, error) {
+	if err := t.queueBudget.DeadlineError(t.ctx, now); err != nil {
 		t.finishPruned(err)
 		return nil, 1, err
 	}

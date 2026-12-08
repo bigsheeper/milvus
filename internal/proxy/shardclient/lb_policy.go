@@ -20,12 +20,15 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/types"
@@ -622,13 +625,18 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 		})
 	}
 
-	// Keep dispatched RPCs on the caller context during mixed-version upgrades.
-	// Older QueryNodes share cancellation across merged Search requests.
+	// Cancel sibling channels when a shard is refused as overloaded so queued
+	// sibling work is pruned before consuming QueryNode CPU, while keeping
+	// non-overload errors on the caller context for mixed-version safety.
+	execCtx, cancelSiblings := context.WithCancel(ctx)
+	defer cancelSiblings()
 	var wg errgroup.Group
+	var overloadOnce sync.Once
+	var overloadErr error
 	// Launch a goroutine for each channel
 	for _, channel := range channelList {
 		wg.Go(func() error {
-			return lb.ExecuteWithRetry(ctx, ChannelWorkload{
+			err := lb.ExecuteWithRetry(execCtx, ChannelWorkload{
 				Db:                workload.Db,
 				CollectionName:    workload.CollectionName,
 				CollectionID:      workload.CollectionID,
@@ -640,9 +648,26 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 				Hedgeable:         workload.Hedgeable,
 				OverloadRetryable: workload.OverloadRetryable,
 			})
+			if isOverloadErr(err) {
+				overloadOnce.Do(func() { overloadErr = err })
+				cancelSiblings()
+			}
+			return err
 		})
 	}
-	return wg.Wait()
+	err = wg.Wait()
+	if overloadErr != nil && ctx.Err() == nil && isCanceledErr(err) {
+		return overloadErr
+	}
+	return err
+}
+
+func isCanceledErr(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	st, ok := status.FromError(err)
+	return ok && st.Code() == codes.Canceled
 }
 
 // ExecuteOneChannel will execute at any one channel in collection

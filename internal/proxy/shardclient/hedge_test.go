@@ -602,40 +602,51 @@ func TestOverloadAfterFailedReplicaEndsRequest(t *testing.T) {
 	assert.Len(t, h.nodes(), 2)
 }
 
-// A request fails with its first failed channel, and stops the work for its
-// other channels then.
-func TestExecutePreservesOtherChannelsOnFailure(t *testing.T) {
+// A request fails with its first failed channel, and cancels sibling channels
+// on overload so queued work is pruned before consuming QueryNode CPU.
+func TestExecuteCancelsOtherChannelsOnFailure(t *testing.T) {
 	paramtable.Init()
-	mgr := NewMockShardClientManager(t)
-	mgr.EXPECT().GetShardLeaderList(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return([]string{"ch-a", "ch-b"}, nil)
-	mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return([]NodeInfo{{NodeID: 1, Address: "localhost", Serviceable: true}}, nil).Maybe()
-	mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(mocks.NewMockQueryNodeClient(t), nil).Maybe()
-	policy := NewLBPolicyImpl(mgr)
-	balancer := NewLatencyWeightedBalancer(mgr)
-	policy.getBalancer = func() LBBalancer { return balancer }
+	for _, tc := range []struct {
+		name       string
+		siblingErr func(context.Context) error
+	}{
+		{name: "context_canceled", siblingErr: func(ctx context.Context) error { return ctx.Err() }},
+		{name: "grpc_canceled", siblingErr: func(context.Context) error { return status.Error(codes.Canceled, "context canceled") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := NewMockShardClientManager(t)
+			mgr.EXPECT().GetShardLeaderList(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return([]string{"ch-a", "ch-b"}, nil)
+			mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return([]NodeInfo{{NodeID: 1, Address: "localhost", Serviceable: true}}, nil).Maybe()
+			mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(mocks.NewMockQueryNodeClient(t), nil).Maybe()
+			policy := NewLBPolicyImpl(mgr)
+			balancer := NewLatencyWeightedBalancer(mgr)
+			policy.getBalancer = func() LBBalancer { return balancer }
 
-	var siblingContext context.Context
-	entered := make(chan struct{})
-	failed := make(chan struct{})
-	err := policy.Execute(context.Background(), CollectionWorkLoad{
-		Nq: 1,
-		Exec: func(ctx context.Context, _ UniqueID, _ types.QueryNodeClient, channel string) error {
-			if channel == "ch-a" {
-				<-entered
-				close(failed)
-				return overloadErr()
-			}
-			close(entered)
-			<-failed
-			siblingContext = ctx
-			return nil
-		},
-	})
-	assert.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
-	require.NotNil(t, siblingContext)
-	assert.NoError(t, siblingContext.Err())
+			var siblingCtxErr error
+			entered := make(chan struct{})
+			err := policy.Execute(context.Background(), CollectionWorkLoad{
+				Nq: 1,
+				Exec: func(ctx context.Context, _ UniqueID, _ types.QueryNodeClient, channel string) error {
+					if channel == "ch-a" {
+						<-entered
+						return overloadErr()
+					}
+					close(entered)
+					select {
+					case <-ctx.Done():
+						siblingCtxErr = ctx.Err()
+						return tc.siblingErr(ctx)
+					case <-time.After(time.Second):
+						return nil
+					}
+				},
+			})
+			assert.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+			assert.ErrorIs(t, siblingCtxErr, context.Canceled)
+		})
+	}
 }
 
 // The handling of an overloaded replica does not depend on the replica

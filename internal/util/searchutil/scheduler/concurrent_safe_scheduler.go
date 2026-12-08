@@ -275,11 +275,11 @@ func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, n
 		// out of time, not refused for the load on this node.
 		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeExpired)
 		req.err <- cleanupTaskError(queued)
-	} else if queued.mustWaitTooLong(head, now) {
+	} else if counter.GetWaitingTaskTotal() >= s.readyBufferSize(req.task, counter) && queued.mustWaitTooLong(head, now) {
 		// The task that leaves the queue next has waited so long that this
-		// one would wait for longer than it may. Refuse it now, while the
-		// request has all its time left, rather than when it has waited for
-		// nothing.
+		// one would wait for longer than it may. Refuse it now once the ready
+		// buffer holds at least one worker wave, so heavy tasks do not starve
+		// idle workers by draining the queue empty.
 		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeOverloaded)
 		req.err <- overloadedError(queued, head.queueDuration(now))
 	} else {
@@ -353,6 +353,13 @@ func (s *scheduler) execRequery() {
 	}
 }
 
+func (s *scheduler) counterFor(t Task) *schedulerCounter {
+	if s.requeryPool != nil && contextutil.GetQueryLabel(t.Context()) == metrics.ReQueryLabel {
+		return &s.requeryCounter
+	}
+	return &s.regularCounter
+}
+
 // processTask runs a dispatched task in its pool worker.
 func (s *scheduler) processTask(queued *queuedTask) (any, error) {
 	// Drop members canceled or past their individual deadline/queue budget
@@ -362,7 +369,12 @@ func (s *scheduler) processTask(queued *queuedTask) (any, error) {
 	// because it is what tells a client that went away from a request
 	// that ran out of time.
 	now := time.Now()
-	survivor, dropped, cause := queued.prune(now)
+	// Only enforce queue-wait overload rejection when another full worker wave
+	// waits behind this task; dropping the last ready tasks leaves workers idle
+	// on heavy queries whose execution time nears maxQueueWait.
+	counter := s.counterFor(queued.Task)
+	checkOverload := counter.GetWaitingTaskTotal() >= s.readyBufferSize(queued.Task, counter)
+	survivor, dropped, cause := queued.prune(now, checkOverload)
 	if dropped > 0 {
 		if survivor == nil {
 			log.Ctx(queued.Context()).Warn("task discarded before executing", zap.Error(cause))
@@ -379,7 +391,7 @@ func (s *scheduler) processTask(queued *queuedTask) (any, error) {
 		finishExpiredTask(queued)
 		return nil, nil
 	}
-	if queued.overloaded(now) {
+	if checkOverload && queued.overloaded(now) {
 		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeOverloaded)
 		finishUnrunTask(queued, overloadedError(queued, queued.queueDuration(now)))
 		return nil, nil
@@ -419,6 +431,19 @@ func (s *scheduler) getPool(t Task) *conc.Pool[any] {
 	return s.pool
 }
 
+// readyBufferSize returns the minimum number of queued tasks to preserve so
+// workers always have a ready wave to run without starving on heavy queries.
+func (s *scheduler) readyBufferSize(t Task, counter *schedulerCounter) int64 {
+	pool := s.getPool(t)
+	if counter == &s.requeryCounter && s.requeryPool != nil {
+		pool = s.requeryPool
+	}
+	if pool == nil {
+		return 1
+	}
+	return max(int64(pool.Cap()), 1)
+}
+
 func readTaskExecuteOutcome(err error) string {
 	if err == nil {
 		return metrics.SuccessLabel
@@ -444,8 +469,11 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 			// member is pruned away.
 			lastWaitingTask.accountedNQ = lastWaitingTask.NQ()
 			// A merged group loses only members canceled or past their individual
-			// deadline/queue budget. Dropped members receive their own error.
-			survivor, dropped, cause := lastWaitingTask.prune(now)
+			// deadline/queue budget. Overload pruning applies only while more
+			// than one ready worker wave waits (lastWaitingTask is still counted
+			// in waitingTaskTotal).
+			checkOverload := counter.GetWaitingTaskTotal() > s.readyBufferSize(lastWaitingTask.Task, counter)
+			survivor, dropped, cause := lastWaitingTask.prune(now, checkOverload)
 			if dropped > 0 {
 				// Said here as well as before execution, so that a request
 				// whose client sees a cancellation can be found in the log
@@ -473,7 +501,7 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 				lastWaitingTask = nil
 				continue
 			}
-			if lastWaitingTask.overloaded(now) {
+			if checkOverload && lastWaitingTask.overloaded(now) {
 				// The queue holds more than the node gets done in the time
 				// the task may wait. Executing it would make the tasks behind
 				// it wait as long: fail it now, so that the Proxy can turn to

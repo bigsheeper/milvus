@@ -548,10 +548,10 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 		return lb.ExecuteWithRetry(ctx, workload.ForChannel(channelList[0], preferredNodeID(workload, channelList[0])))
 	}
 
-	wg, _ := errgroup.WithContext(ctx)
+	wg, gCtx := errgroup.WithContext(ctx)
 	for _, channel := range channelList {
 		wg.Go(func() error {
-			return lb.ExecuteWithRetry(ctx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
+			return lb.ExecuteWithRetry(gCtx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
 		})
 	}
 	return wg.Wait()

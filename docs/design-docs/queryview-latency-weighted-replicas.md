@@ -132,11 +132,17 @@ queue time and fail the excess fast:
 (default `0.15`; refreshable) bounds how long a read task may wait in the
 queue (`min(maxQueueWait, maxQueueWaitRatio * time left until the deadline)`,
 where `queryNode.scheduler.maxQueueWait` defaults to `1s` and also applies to
-tasks without a deadline). A new task is refused immediately with
-`ErrServiceTooManyRequests` when the next task at the head of the queue (`head`)
-has waited more than half of the new task's limit. Already-expired tasks fail
-as expired rather than overloaded, and tasks waiting beyond their limit by
-dequeue time are refused then (`read_task_queue_duration{outcome="overloaded"}`).
+tasks without a deadline). To avoid starving workers on heavy queries whose
+execution time nears `maxQueueWait`, the scheduler preserves one worker wave
+(`MaxReadConcurrency` / `MaxGpuReadConcurrency`) of ready-buffer tasks before
+applying queue-wait overload refusals: a new task is refused immediately with
+`ErrServiceTooManyRequests` when at least one worker wave is already waiting
+and the next task at the head of the queue (`head`) has waited more than half
+of the new task's limit. Already-expired or canceled tasks always fail as
+expired/canceled regardless of queue depth, and tasks waiting beyond their
+limit by dequeue or pre-execution time are refused as overloaded only while
+another full worker wave still waits behind them
+(`read_task_queue_duration{outcome="overloaded"}`).
 
 Tasks whose context carries `DeleteQueryLabel` are exempt from this queue wait
 limit. This protects legacy delete-by-expression QueryStream tasks: another

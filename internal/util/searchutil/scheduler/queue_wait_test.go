@@ -57,10 +57,17 @@ func TestMaxQueueWait(t *testing.T) {
 	assert.Positive(t, maxQueueWait(taskWithTimeout(t, now, time.Second), now.Add(2*time.Second)))
 }
 
+func newSchedulerWithCap(cap int) *scheduler {
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	s.pool.Release()
+	s.pool = conc.NewPool[any](cap)
+	return s
+}
+
 func TestSchedulerFailsTaskThatWaitedTooLong(t *testing.T) {
 	setQueueWait(t, "0.1", "1s")
 	now := time.Now()
-	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	s := newSchedulerWithCap(1)
 	defer s.Stop()
 
 	add := func(task Task, at time.Time) {
@@ -68,7 +75,8 @@ func TestSchedulerFailsTaskThatWaitedTooLong(t *testing.T) {
 		s.handleAddTaskRequest(addTaskReq{task: task, err: errCh}, 0, at)
 		require.NoError(t, <-errCh)
 	}
-	// May wait 200ms and has waited 300ms.
+	// May wait 200ms and has waited 300ms; another task waits behind it so
+	// waiting (2) exceeds the ready buffer (1).
 	late := taskWithTimeout(t, now.Add(-300*time.Millisecond), 2*time.Second)
 	add(late, now.Add(-300*time.Millisecond))
 	// May wait 200ms and has waited 100ms.
@@ -110,12 +118,13 @@ func addAt(s *scheduler, task Task, at time.Time) error {
 	return <-errCh
 }
 
-// A task is refused when it is queued if the task that leaves the queue next
-// has already waited for more than half of what the new task may wait.
+// A task is refused when it is queued if the ready buffer is already full and
+// the task that leaves the queue next has already waited for more than half of
+// what the new task may wait.
 func TestSchedulerRefusesTaskBehindHeadThatWaitedLong(t *testing.T) {
 	setQueueWait(t, "0.1", "1s")
 	now := time.Now()
-	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	s := newSchedulerWithCap(1)
 	defer s.Stop()
 
 	// Nothing waits: let in.
@@ -206,41 +215,54 @@ func TestSchedulerRunsTaskThatArrivesAfterIdleTime(t *testing.T) {
 	}
 }
 
-// A worker can become available after the task passed its dequeue check.
+// A worker can become available after the task passed its dequeue check:
+// when another ready wave waits behind it, the stale task is refused as
+// overloaded; when no backlog waits behind it, the non-expired task runs so
+// workers do not starve on heavy queries.
 func TestQueueBudgetCheckedAfterWorkerWait(t *testing.T) {
-	setQueueWait(t, "0.1", "20ms")
-	s := newScheduler(newFIFOPolicy()).(*scheduler)
-	s.pool.Release()
-	s.pool = conc.NewPool[any](1)
-	occupied := make(chan struct{})
-	release := make(chan struct{})
-	blocker := s.pool.Submit(func() (any, error) {
-		close(occupied)
-		<-release
-		return nil, nil
-	})
-	<-occupied
-	s.wg.Add(1)
-	go s.exec()
-	executed := false
-	task := newMockTask(mockTaskConfig{executeCost: time.Millisecond, execution: func(context.Context) error {
-		executed = true
-		return nil
-	}})
-	queued := newQueuedTask(task, time.Now())
-	require.False(t, queued.overloaded(time.Now()))
-	s.execChan <- queued
-	// Hold the only worker until the task's budget has actually expired.
-	time.Sleep(30 * time.Millisecond)
-	close(release)
-	_, err := blocker.Await()
-	require.NoError(t, err)
-	require.ErrorIs(t, task.Wait(), merr.ErrServiceTooManyRequests)
-	require.False(t, executed)
-	close(s.execChan)
-	s.wg.Wait()
-	s.pool.Release()
-	s.gpuPool.Release()
+	for _, hasBacklog := range []bool{true, false} {
+		t.Run(map[bool]string{true: "with_backlog", false: "without_backlog"}[hasBacklog], func(t *testing.T) {
+			setQueueWait(t, "0.1", "20ms")
+			s := newSchedulerWithCap(1)
+			occupied := make(chan struct{})
+			release := make(chan struct{})
+			blocker := s.pool.Submit(func() (any, error) {
+				close(occupied)
+				<-release
+				return nil, nil
+			})
+			<-occupied
+			s.wg.Add(1)
+			go s.exec()
+			executed := false
+			task := newMockTask(mockTaskConfig{executeCost: time.Millisecond, execution: func(context.Context) error {
+				executed = true
+				return nil
+			}})
+			queued := newQueuedTask(task, time.Now())
+			require.False(t, queued.overloaded(time.Now()))
+			if hasBacklog {
+				s.updateWaitingTaskCounter(1, 1)
+			}
+			s.execChan <- queued
+			// Hold the only worker until the task's budget has actually expired.
+			time.Sleep(30 * time.Millisecond)
+			close(release)
+			_, err := blocker.Await()
+			require.NoError(t, err)
+			if hasBacklog {
+				require.ErrorIs(t, task.Wait(), merr.ErrServiceTooManyRequests)
+				require.False(t, executed)
+			} else {
+				require.NoError(t, task.Wait())
+				require.True(t, executed)
+			}
+			close(s.execChan)
+			s.wg.Wait()
+			s.pool.Release()
+			s.gpuPool.Release()
+		})
+	}
 }
 
 func TestMergeAllowsDifferentQueueBudgets(t *testing.T) {
@@ -269,13 +291,24 @@ func TestMergeAllowsDifferentQueueBudgets(t *testing.T) {
 
 type queueBudgetTestTask struct {
 	Task
-	budget      QueueBudget
-	pruneQueued func(time.Time) (Task, int, error)
+	budget       QueueBudget
+	pruneQueued  func(time.Time) (Task, int, error)
+	pruneExpired func(time.Time) (Task, int, error)
 }
 
 func (t *queueBudgetTestTask) SetQueueBudget(b QueueBudget) { t.budget = b }
 func (t *queueBudgetTestTask) QueueBudget() QueueBudget     { return t.budget }
 func (t *queueBudgetTestTask) PruneQueued(now time.Time) (Task, int, error) {
+	if t.pruneQueued != nil {
+		return t.pruneQueued(now)
+	}
+	return t, 0, nil
+}
+
+func (t *queueBudgetTestTask) PruneExpired(now time.Time) (Task, int, error) {
+	if t.pruneExpired != nil {
+		return t.pruneExpired(now)
+	}
 	if t.pruneQueued != nil {
 		return t.pruneQueued(now)
 	}
@@ -309,14 +342,17 @@ func TestDeleteQueryQueueWaitExemption(t *testing.T) {
 	newDelete := func(ctx context.Context) Task {
 		return newMockTask(mockTaskConfig{ctx: contextutil.WithQueryLabel(ctx, metrics.DeleteQueryLabel)})
 	}
-	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	s := newSchedulerWithCap(1)
 	defer s.Stop()
 	deleteTask := newDelete(t.Context())
 	require.Zero(t, maxQueueWait(deleteTask, now))
-	// An old head rejects ordinary reads but admits delete queries.
-	s.head = newQueuedTask(taskWithTimeout(t, now, time.Hour), now.Add(-time.Minute))
+	// An old head filling the ready buffer rejects ordinary reads but admits delete queries.
+	require.NoError(t, addAt(s, taskWithTimeout(t, now, time.Hour), now.Add(-time.Minute)))
+	head, _, _ := s.setupExecListener(nil, now)
+	require.True(t, head.valid())
 	require.ErrorIs(t, addAt(s, taskWithTimeout(t, now, time.Hour), now), merr.ErrServiceTooManyRequests)
 	require.NoError(t, addAt(s, deleteTask, now))
+	s.updateWaitingTaskCounter(-1, -head.countedNQ())
 	next, _, _ := s.setupExecListener(nil, now.Add(time.Minute))
 	require.True(t, next.valid())
 	require.Same(t, deleteTask, next.Task)
@@ -334,6 +370,127 @@ func TestDeleteQueryQueueWaitExemption(t *testing.T) {
 	deadline, cancelDeadline := context.WithDeadline(t.Context(), now.Add(time.Minute))
 	defer cancelDeadline()
 	require.ErrorIs(t, addAt(s, newDelete(deadline), now.Add(2*time.Minute)), context.DeadlineExceeded)
+}
+
+func TestSchedulerPreservesReadyBufferOnAdmission(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	now := time.Now()
+	s := newSchedulerWithCap(2)
+	defer s.Stop()
+
+	// Head has waited 600ms (> 500ms admit threshold), but only 1 task is
+	// waiting for 2 workers: admit the second ready-buffer task so both workers
+	// stay fed, then refuse the third.
+	require.NoError(t, addAt(s, taskWithTimeout(t, now, time.Minute), now))
+	head, _, _ := s.setupExecListener(nil, now)
+	require.True(t, head.valid())
+
+	at := now.Add(600 * time.Millisecond)
+	require.NoError(t, addAt(s, taskWithTimeout(t, at, time.Minute), at))
+	require.EqualValues(t, 2, s.GetWaitingTaskTotal())
+	assert.ErrorIs(t, addAt(s, taskWithTimeout(t, at, time.Minute), at), merr.ErrServiceTooManyRequests)
+}
+
+func TestSchedulerPreservesReadyBufferOnDequeue(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	now := time.Now()
+	s := newSchedulerWithCap(2)
+	defer s.Stop()
+
+	// Queue 3 tasks that have all waited past maxQueueWait (1.5s > 1s).
+	// The first exceeds the ready buffer (waiting=3 > 2) and is dropped as
+	// overloaded; the last 2 (waiting <= 2) are preserved to feed both workers.
+	old := now.Add(-1500 * time.Millisecond)
+	t1 := taskWithTimeout(t, old, time.Minute)
+	t2 := taskWithTimeout(t, old, time.Minute)
+	t3 := taskWithTimeout(t, old, time.Minute)
+	require.NoError(t, addAt(s, t1, old))
+	require.NoError(t, addAt(s, t2, old))
+	require.NoError(t, addAt(s, t3, old))
+	require.EqualValues(t, 3, s.GetWaitingTaskTotal())
+
+	next, nq, _ := s.setupExecListener(nil, now)
+	require.True(t, next.valid())
+	assert.Same(t, t2, next.Task)
+	assert.ErrorIs(t, t1.Wait(), merr.ErrServiceTooManyRequests)
+	s.updateWaitingTaskCounter(-1, -nq)
+
+	next, nq, _ = s.setupExecListener(nil, now)
+	require.True(t, next.valid())
+	assert.Same(t, t3, next.Task)
+	s.updateWaitingTaskCounter(-1, -nq)
+	assert.Zero(t, s.GetWaitingTaskTotal())
+}
+
+func TestSchedulerPruneExpiredStillDropsCanceledAndDeadlineWithoutBacklog(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	now := time.Now()
+	s := newSchedulerWithCap(2)
+	defer s.Stop()
+
+	old := now.Add(-2 * time.Second)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledTask := newMockTask(mockTaskConfig{ctx: canceledCtx, executeCost: time.Millisecond})
+	expiredTask := taskWithTimeout(t, old, time.Second)
+	liveTask := taskWithTimeout(t, old, time.Minute)
+
+	// Push directly via policy so even canceled/expired tasks reach dequeue.
+	for _, task := range []Task{canceledTask, expiredTask, liveTask} {
+		queued := newQueuedTask(task, old)
+		added, err := s.policy.Push(queued)
+		require.NoError(t, err)
+		s.updateWaitingTaskCounter(int64(added), queued.NQ())
+	}
+	// Set waiting to 2 (ready buffer) after simulating only canceled + expired + live.
+	// Canceled and deadline-expired tasks must still be dropped regardless of buffer.
+	next, _, _ := s.setupExecListener(nil, now)
+	require.True(t, next.valid())
+	assert.Same(t, liveTask, next.Task)
+	assert.ErrorIs(t, canceledTask.Wait(), context.Canceled)
+	assert.ErrorIs(t, expiredTask.Wait(), context.DeadlineExceeded)
+}
+
+func TestSchedulerSelectsPruneMethodByBacklog(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	now := time.Now()
+	s := newSchedulerWithCap(1)
+	defer s.Stop()
+
+	var queuedCalls, expiredCalls int
+	task1 := &queueBudgetTestTask{
+		Task: newMockTask(mockTaskConfig{nq: 1}),
+		pruneQueued: func(time.Time) (Task, int, error) {
+			queuedCalls++
+			return nil, 1, queueOverloadedError(time.Second, 2*time.Second)
+		},
+		pruneExpired: func(time.Time) (Task, int, error) {
+			expiredCalls++
+			return nil, 0, nil
+		},
+	}
+	task2 := &queueBudgetTestTask{
+		Task: newMockTask(mockTaskConfig{nq: 1}),
+		pruneQueued: func(time.Time) (Task, int, error) {
+			queuedCalls++
+			return nil, 1, queueOverloadedError(time.Second, 2*time.Second)
+		},
+	}
+	task2.pruneExpired = func(time.Time) (Task, int, error) {
+		expiredCalls++
+		return task2, 0, nil
+	}
+	require.NoError(t, addAt(s, task1, now))
+	require.NoError(t, addAt(s, task2, now))
+
+	// With 2 waiting > readyBuffer(1): task1 runs PruneQueued (overload enabled)
+	// and is dropped; then task2 sees waiting=1 <= readyBuffer(1) and runs
+	// PruneExpired (overload skipped) so it survives.
+	next, _, _ := s.setupExecListener(nil, now.Add(2*time.Second))
+	require.True(t, next.valid())
+	assert.Same(t, task2, next.Task)
+	assert.Equal(t, 1, queuedCalls)
+	assert.Equal(t, 1, expiredCalls)
 }
 
 func TestDeleteQueryRunsAfterWorkerWait(t *testing.T) {

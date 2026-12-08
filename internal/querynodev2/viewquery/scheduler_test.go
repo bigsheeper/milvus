@@ -146,9 +146,11 @@ func TestViewReadsRefusedByReadQueue(t *testing.T) {
 	paramtable.Init()
 	cfg := paramtable.Get()
 	cfg.Save(cfg.QueryNodeCfg.MaxQueueWaitRatio.Key, "0")
+	cfg.Save(cfg.QueryNodeCfg.MaxReadConcurrency.Key, "0.0001")
 	t.Cleanup(func() {
 		cfg.Reset(cfg.QueryNodeCfg.MaxQueueWaitRatio.Key)
 		cfg.Reset(cfg.QueryNodeCfg.MaxQueueWait.Key)
+		cfg.Reset(cfg.QueryNodeCfg.MaxReadConcurrency.Key)
 	})
 	queue := readscheduler.NewScheduler("fifo")
 	queue.Start()
@@ -162,13 +164,17 @@ func TestViewReadsRefusedByReadQueue(t *testing.T) {
 	newHeldTask := func() holdReadTask {
 		return holdReadTask{Task: tasks.NewQueryTask(ctx, nil, nil, &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{}}), release: release}
 	}
+	// Fill the single worker, the blocked exec() Submit handoff, and one
+	// waiting head in the ready buffer (waiting == 1 == MaxReadConcurrency).
 	require.NoError(t, queue.Add(newHeldTask()))
-	// Once the first task reaches PreExecute, the second becomes the waiting head.
 	require.Eventually(t, func() bool { return queue.GetWaitingTaskTotal() == 0 }, time.Second, time.Millisecond)
 	require.NoError(t, queue.Add(newHeldTask()))
-	// Synchronize with the scheduling loop after it picks the second task.
+	require.Eventually(t, func() bool { return queue.GetWaitingTaskTotal() == 0 }, time.Second, time.Millisecond)
+	require.NoError(t, queue.Add(newHeldTask()))
+	// Synchronize with the scheduling loop after it picks the waiting head.
 	_, err := queue.ClearQueued(ctx, func(readscheduler.Task) bool { return false }, "")
 	require.NoError(t, err)
+	require.EqualValues(t, 1, queue.GetWaitingTaskTotal())
 	cfg.Save(cfg.QueryNodeCfg.MaxQueueWait.Key, "1ns")
 	cfg.Save(cfg.QueryNodeCfg.MaxQueueWaitRatio.Key, "0.1")
 

@@ -28,7 +28,7 @@ type QueueBudget struct {
 	MaxWait     time.Duration
 }
 
-func (b QueueBudget) ExpiryError(ctx context.Context, now time.Time) error {
+func (b QueueBudget) DeadlineError(ctx context.Context, now time.Time) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -36,6 +36,13 @@ func (b QueueBudget) ExpiryError(ctx context.Context, now time.Time) error {
 		if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
 			return context.DeadlineExceeded
 		}
+	}
+	return nil
+}
+
+func (b QueueBudget) ExpiryError(ctx context.Context, now time.Time) error {
+	if err := b.DeadlineError(ctx, now); err != nil {
+		return err
 	}
 	if b.MaxWait > 0 && now.Sub(b.EnqueueTime) > b.MaxWait {
 		return queueOverloadedError(b.MaxWait, now.Sub(b.EnqueueTime))
@@ -50,11 +57,19 @@ type QueueBudgetTask interface {
 	SetQueueBudget(QueueBudget)
 	QueueBudget() QueueBudget
 	PruneQueued(time.Time) (Task, int, error)
+	PruneExpired(time.Time) (Task, int, error)
 }
 
-func (t *queuedTask) prune(now time.Time) (Task, int, error) {
+func (t *queuedTask) prune(now time.Time, checkOverload bool) (Task, int, error) {
 	if group, ok := t.Task.(QueueBudgetTask); ok {
-		survivor, dropped, cause := group.PruneQueued(now)
+		var survivor Task
+		var dropped int
+		var cause error
+		if checkOverload {
+			survivor, dropped, cause = group.PruneQueued(now)
+		} else {
+			survivor, dropped, cause = group.PruneExpired(now)
+		}
 		if survivor != nil {
 			budget := survivor.(QueueBudgetTask).QueueBudget()
 			t.enqueueTime, t.maxWait = budget.EnqueueTime, budget.MaxWait

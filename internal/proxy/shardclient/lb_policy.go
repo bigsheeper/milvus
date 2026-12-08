@@ -27,6 +27,8 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/types"
@@ -613,14 +615,24 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 		return lb.ExecuteWithRetry(ctx, workload.ForChannel(channelList[0], preferredNodeID(workload, channelList[0])))
 	}
 
-	// Keep dispatched RPCs on the caller context during mixed-version upgrades.
-	// Older QueryNodes share cancellation across merged Search requests.
+	// Cancel sibling channels when a shard is refused as overloaded so queued
+	// sibling work is pruned before consuming QueryNode CPU, while keeping
+	// non-overload errors on the caller context for mixed-version safety and
+	// independent retry budgets.
+	execCtx, cancelSiblings := context.WithCancel(ctx)
+	defer cancelSiblings()
 	var wg errgroup.Group
 	var unknownOnce sync.Once
 	var unknownErr error
+	var overloadOnce sync.Once
+	var overloadErr error
 	for _, channel := range channelList {
 		wg.Go(func() error {
-			err := lb.ExecuteWithRetry(ctx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
+			err := lb.ExecuteWithRetry(execCtx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
+			if isOverloadErr(err) {
+				overloadOnce.Do(func() { overloadErr = err })
+				cancelSiblings()
+			}
 			if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
 				unknownOnce.Do(func() { unknownErr = err })
 			}
@@ -633,7 +645,18 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 	if unknownErr != nil {
 		return unknownErr
 	}
+	if overloadErr != nil && ctx.Err() == nil && isCanceledErr(err) {
+		return overloadErr
+	}
 	return err
+}
+
+func isCanceledErr(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	st, ok := status.FromError(err)
+	return ok && st.Code() == codes.Canceled
 }
 
 // ExecuteOneChannel will execute at any one channel in collection

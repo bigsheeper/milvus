@@ -521,3 +521,28 @@ func TestPruneQueuedCancellationDeadlineAndUnlimitedMember(t *testing.T) {
 	require.EqualValues(t, 5, unlimited.NQ())
 	assertNotNotified(t, unlimited)
 }
+
+func TestPruneExpiredKeepsOverloadedMemberDropsCanceledAndDeadline(t *testing.T) {
+	at := time.Now()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	owner := newGroupMember(canceledCtx, 2)
+	deadlineCtx, stop := context.WithDeadline(context.Background(), at.Add(time.Hour))
+	defer stop()
+	expired := newGroupMember(deadlineCtx, 3)
+	overloaded := newGroupMember(context.Background(), 5)
+	for _, member := range []*SearchTask{owner, expired, overloaded} {
+		member.SetQueueBudget(scheduler.QueueBudget{EnqueueTime: at, MaxWait: time.Minute})
+	}
+	require.True(t, owner.Merge(expired))
+	require.True(t, owner.Merge(overloaded))
+	cancel()
+
+	pruned, dropped, _ := owner.PruneExpired(at.Add(2 * time.Hour))
+	require.Same(t, overloaded, pruned)
+	require.Equal(t, 2, dropped)
+	require.ErrorIs(t, waitResult(t, owner), context.Canceled)
+	require.ErrorIs(t, waitResult(t, expired), context.DeadlineExceeded)
+	require.EqualValues(t, 5, overloaded.NQ())
+	assertNotNotified(t, overloaded)
+}

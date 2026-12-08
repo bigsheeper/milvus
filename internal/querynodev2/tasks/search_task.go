@@ -115,7 +115,7 @@ func (t *SearchTask) subTaskAt(i int) *SearchTask {
 }
 
 func (t *SearchTask) IsGpuIndex() bool {
-	return t.collection.IsGpuIndex()
+	return t.collection != nil && t.collection.IsGpuIndex()
 }
 
 func (t *SearchTask) Context() context.Context {
@@ -528,6 +528,12 @@ func (t *SearchTask) QueueBudget() scheduler.QueueBudget { return t.queueBudget 
 // PruneQueued preserves each member's own expiry and completion error.
 func (t *SearchTask) PruneQueued(now time.Time) (scheduler.Task, int, error) {
 	return t.pruneMembers(func(m *SearchTask) error { return m.queueBudget.ExpiryError(m.ctx, now) })
+}
+
+// PruneExpired drops only canceled or deadline-expired members, keeping live
+// requests when no backlog waits behind this task.
+func (t *SearchTask) PruneExpired(now time.Time) (scheduler.Task, int, error) {
+	return t.pruneMembers(func(m *SearchTask) error { return m.queueBudget.DeadlineError(m.ctx, now) })
 }
 
 // PruneCanceled implements scheduler.PrunableTask. It must run before
